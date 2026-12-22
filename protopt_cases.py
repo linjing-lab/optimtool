@@ -21,7 +21,7 @@ Command line
   python protopt_cases.py
   python protopt_cases.py --inputs-dir protopt_inputs --output-dir runs/cases
   python protopt_cases.py --tour-only
-  python protopt_cases.py --case binder.pdb --print-config
+  python protopt_cases.py --print-config
 """
 
 from __future__ import annotations
@@ -648,8 +648,6 @@ def main(argv=None) -> int:
                          "env protopt_inputs overrides)")
     ap.add_argument("--output-dir", default=None,
                     help="where the tour writes designed PDBs (default: <inputs-dir>/cases_output)")
-    ap.add_argument("--case", default=None,
-                    help="run the input tour on a single filename, e.g. binder.pdb")
     ap.add_argument("--tour-only", action="store_true",
                     help="skip the full 14-solver matrix")
     ap.add_argument("--catalogue-only", action="store_true",
@@ -664,10 +662,6 @@ def main(argv=None) -> int:
 
     inputs_dir = Path(args.inputs_dir) if args.inputs_dir else default_inputs_dir()
     paths = discover_inputs(inputs_dir)
-    if args.case:
-        paths = [p for p in paths if p.name == args.case]
-        if not paths:
-            ap.error(f"--case {args.case!r} not found in {inputs_dir}")
     out_dir = (Path(args.output_dir) if args.output_dir
                else inputs_dir / "cases_output")
 

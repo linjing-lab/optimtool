@@ -65,18 +65,14 @@ Command line
   python protopt.py --pdb 2BEG.pdb --design-type mcmc_annealing \\
       --cycles 12 --temperature-start 2.0 --temperature-end 0.02 --seed 7
 
-  # 11) JSON / YAML config overrides (CLI > --config > --design-type > DEFAULTS)
-  python protopt.py --pdb 1ABC.cif --config cfg.yaml --design-type interface_binder --cycles 6
-  python protopt.py --pdb 1ABC.pdb --config cfg.json --print-summary
-
-  # 12) Explicit term weights (name=weight syntax) let the contact term drive
+  # 11) Explicit term weights (name=weight syntax) let the contact term drive
   #     mutations
   python protopt.py --pdb demo_complex.pdb --design-type full_redesign \\
       --objectives 'contact_energy=1.0,sequence_prior=0.05,composition=0.5' \\
       --cycles 4 --print-summary
 
 Every optional flag defaults to None unless given explicitly; the effective
-config is DEFAULTS <- --design-type preset <- --config file <- CLI flags.
+config is DEFAULTS <- --design-type preset <- CLI flags.
 """
 
 from __future__ import annotations
@@ -94,11 +90,6 @@ import sympy as sp
 
 import optimtool.unconstrain as _ot_unconstrain
 import optimtool.constrain as _ot_constrain
-
-try:  # pragma: no cover - yaml is optional
-    import yaml as _yaml_mod
-except Exception:  # pragma: no cover
-    _yaml_mod = None
 
 __all__ = [
     "read_structure", "read_pdb", "read_mmcif",
@@ -1511,25 +1502,12 @@ def design_type_examples() -> str:
     return "\n".join(lines)
 
 
-def load_config(path: Optional[str] = None,
-                overrides: Optional[Dict[str, object]] = None,
+def load_config(overrides: Optional[Dict[str, object]] = None,
                 design_type: Optional[str] = None) -> Dict[str, object]:
-    """Effective config = DEFAULTS <- design-type preset <- config file <- overrides."""
+    """Effective config = DEFAULTS <- design-type preset <- overrides."""
     cfg = dict(DEFAULTS)
-    data: Dict[str, object] = {}
-    if path:
-        p = Path(path)
-        text = p.read_text(encoding="utf-8")
-        if _yaml_mod is not None and p.suffix.lower() in (".yaml", ".yml"):
-            data = _yaml_mod.safe_load(text) or {}
-        else:
-            data = json.loads(text)
-        if not isinstance(data, dict):
-            data = {}
-    name = (design_type if design_type is not None
-            else data.get("design_type") or cfg.get("design_type"))
+    name = design_type if design_type is not None else cfg.get("design_type")
     cfg.update(resolve_design_type(name))
-    cfg.update(data)
     if overrides:
         cfg.update({k: v for k, v in overrides.items() if v is not None})
     cfg["design_type"] = str(name)
@@ -1757,27 +1735,26 @@ def _build_argparser():
         prog="protopt",
         description="Generic model-agnostic protein/nucleic/ligand design optimizer kernel",
         epilog="Every optional flag defaults to None: unless given explicitly, the value "
-               "comes from --config (if any) and then from DEFAULTS. "
+               "comes from the --design-type preset and then from DEFAULTS. "
                "Command-line flags have the highest priority.")
     ap.add_argument("--pdb", default=None, help="structure file (.pdb / .cif / .mmcif)")
     ap.add_argument("--designed-chain", default=None,
                     help="chain to design (default: first protein chain)")
-    ap.add_argument("--config", default=None, help="JSON/YAML config file")
     ap.add_argument("--design-type", default=None, choices=sorted(DESIGN_TYPES),
                     help="protein-design optimization type (preset config; "
-                         "default: DEFAULTS/config)")
+                         "default: DEFAULTS/preset)")
     ap.add_argument("--list-design-types", action="store_true",
                     help="print all design types and their command-line examples, then exit")
 
     # -- loop / branch --
     ap.add_argument("--cycles", type=int, default=None,
-                    help="number of design cycles (default: DEFAULTS/config)")
+                    help="number of design cycles (default: DEFAULTS/preset)")
     ap.add_argument("--block-size", type=int, default=None,
-                    help="residues mutated per GradMCMC block (default: DEFAULTS/config)")
+                    help="residues mutated per GradMCMC block (default: DEFAULTS/preset)")
     ap.add_argument("--grad-steps", type=int, default=None,
-                    help="relaxation steps per block (default: DEFAULTS/config)")
+                    help="relaxation steps per block (default: DEFAULTS/preset)")
     ap.add_argument("--topk", type=int, default=None,
-                    help="top-k logits considered per position (default: DEFAULTS/config)")
+                    help="top-k logits considered per position (default: DEFAULTS/preset)")
     ap.add_argument("--temperature-start", type=float, default=None,
                     help="annealing start temperature (default: 1.0)")
     ap.add_argument("--temperature-end", type=float, default=None,
@@ -1785,17 +1762,17 @@ def _build_argparser():
 
     # -- optimtool backend --
     ap.add_argument("--solver", default=None, choices=available_solvers(),
-                    help="optimtool solver (default: DEFAULTS/config)")
+                    help="optimtool solver (default: DEFAULTS/preset)")
     ap.add_argument("--epsilon", type=float, default=None,
                     help="stopping precision passed to the optimtool solver, > 0 "
-                         "(default: DEFAULTS/config)")
+                         "(default: DEFAULTS/preset)")
     ap.add_argument("--timeout", type=float, default=None,
                     help="wall-clock budget in seconds for each solver call; 0 disables the "
-                         "guard (default: DEFAULTS/config)")
+                         "guard (default: DEFAULTS/preset)")
 
     # -- design space / objectives --
     ap.add_argument("--objectives", default=None,
-                    help="comma-separated objective terms (default: DEFAULTS/config weights)")
+                    help="comma-separated objective terms (default: DEFAULTS/preset weights)")
     ap.add_argument("--fixed-residues", default=None,
                     help="residue spec that is kept fixed, e.g. 'A23,A40-55'")
     ap.add_argument("--designable-residues", default=None,
@@ -1804,16 +1781,16 @@ def _build_argparser():
                     help="amino acids excluded everywhere, e.g. 'CP'")
     ap.add_argument("--per-residue-omissions", default=None,
                     help='per-position exclusions as a JSON object, '
-                         'e.g. {"A2": "GP"} (default: DEFAULTS/config)')
+                         'e.g. {"A2": "GP"} (default: DEFAULTS/preset)')
     ap.add_argument("--composition-target", default=None,
                     help='composition objective target as JSON, '
                          'e.g. \'{"A":0.2,"L":0.2}\' (implies the composition term)')
 
     # -- io --
     ap.add_argument("--seed", type=int, default=None,
-                    help="random seed (default: DEFAULTS/config)")
+                    help="random seed (default: DEFAULTS/preset)")
     ap.add_argument("--output-dir", default=None,
-                    help="output directory (default: DEFAULTS/config)")
+                    help="output directory (default: DEFAULTS/preset)")
     ap.add_argument("--print-summary", action="store_true")
     return ap
 
@@ -1871,7 +1848,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (TypeError, ValueError):
             ap.error("--composition-target fractions must be numbers")
 
-    cfg = load_config(args.config, design_type=args.design_type, overrides={
+    cfg = load_config(design_type=args.design_type, overrides={
         "cycles": args.cycles,
         "solver": args.solver,
         "epsilon": args.epsilon,
