@@ -15,8 +15,68 @@ Layout
 
 Command line
 ------------
-  python protopt.py --pdb 2BEG.pdb --cycles 4 --output-dir runs/x
-  python protopt.py --pdb 1ABC.cif --designed-chain B --objectives contact_energy,sequence_prior
+  # 0) List all protein-design optimization types and their command-line
+  #     examples (the examples are written in this file)
+  python protopt.py --list-design-types
+
+  # 0b) Quick check with the bundled demo_complex.pdb / .cif in this directory
+  #     (two protein chains + DNA + ligand/ion/water, covering both the PDB
+  #      and mmCIF readers)
+  python protopt.py --pdb demo_complex.pdb --design-type interface_binder \\
+      --designable-residues A1-12 --cycles 3 --print-summary
+
+  # 1) Full-chain redesign (scalar solver + GradMCMC, the default type)
+  python protopt.py --pdb 2BEG.pdb --design-type full_redesign --cycles 4 --output-dir runs/full
+
+  # 2) Interface binder design: freeze the motif, open the interface segment
+  #    only, exclude Cys/Pro
+  python protopt.py --pdb binder.pdb --designed-chain A --design-type interface_binder \\
+      --designable-residues A20-45 --fixed-residues A23,A27 \\
+      --omit-amino-acids CP --print-summary
+
+  # 3) Functional-motif scaffolding: motif_consistency freezes catalytic sites
+  python protopt.py --pdb enzyme.pdb --design-type motif_scaffold \\
+      --fixed-residues A10,A12,A15 --objectives contact_energy,motif_consistency,sequence_prior
+
+  # 4) Global amino-acid composition bias (composition term + term_kwargs)
+  python protopt.py --pdb 1ABC.pdb --design-type composition_bias \\
+      --composition-target '{"A":0.2,"L":0.2,"K":0.1}' --cycles 8
+
+  # 5) Hydrophobic-core repacking with a per-position exclusion table
+  python protopt.py --pdb core.pdb --design-type hydrophobic_core \\
+      --per-residue-omissions '{"A5,A9":"DEKR","A12-14":"P"}' --solver L_BFGS
+
+  # 6) Charge / salt-bridge tuning via the inequality-constraint solver branch
+  python protopt.py --pdb complex.pdb --design-type charge_optimization \\
+      --solver penalty_quadraticu --epsilon 1e-4
+
+  # 7) Loop remodel: small blocks, hotter annealing
+  python protopt.py --pdb loop.pdb --design-type loop_remodel \\
+      --designable-residues A30-42 --block-size 2 --topk 3
+
+  # 8) Equality-constraint solver branch (simplex normalisation as cons table)
+  python protopt.py --pdb 1ABC.cif --designed-chain B --design-type constraint_solver \\
+      --solver lagrange_augmentede --cycles 5
+
+  # 9) Least-squares solver branch (objective gradient as residual system)
+  python protopt.py --pdb 1ABC.pdb --design-type residual_solver --solver gauss_newton
+
+  # 10) Long MCMC annealing with all-atom PDB output
+  python protopt.py --pdb 2BEG.pdb --design-type mcmc_annealing \\
+      --cycles 12 --temperature-start 2.0 --temperature-end 0.02 --seed 7
+
+  # 11) JSON / YAML config overrides (CLI > --config > --design-type > DEFAULTS)
+  python protopt.py --pdb 1ABC.cif --config cfg.yaml --design-type interface_binder --cycles 6
+  python protopt.py --pdb 1ABC.pdb --config cfg.json --print-summary
+
+  # 12) Explicit term weights (name=weight syntax) let the contact term drive
+  #     mutations
+  python protopt.py --pdb demo_complex.pdb --design-type full_redesign \\
+      --objectives 'contact_energy=1.0,sequence_prior=0.05,composition=0.5' \\
+      --cycles 4 --print-summary
+
+Every optional flag defaults to None unless given explicitly; the effective
+config is DEFAULTS <- --design-type preset <- --config file <- CLI flags.
 """
 
 from __future__ import annotations
@@ -48,6 +108,8 @@ __all__ = [
     "OptimtoolBackend", "available_solvers", "OptimResult",
     "DesignDriver", "load_config", "mutations_between",
     "contact_potential",
+    "DESIGN_TYPES", "DESIGN_TYPE_EXAMPLES", "resolve_design_type",
+    "design_type_examples", "CycleRecord",
 ]
 
 
@@ -756,29 +818,58 @@ class DesignSpace:
         return "".join(cplx.design_chain.residues[i].aa for i in self.positions)
 
     def select(self, chain_sequence: str) -> str:
-        # chain_sequence is a full per-residue string (as in PDB records);
-        # positions index the canonical-protein view, so map via that view
+        """Pick the design positions out of a full chain sequence string.
+
+        ``positions`` holds indices into ``chain.residues``; ``view`` is the
+        canonical-protein view used by :meth:`Chain.sequence`.  Map each
+        position to its rank in that view instead of slicing from the head,
+        so a designable window in the middle of a chain stays correct.
+        """
         view = [i for i, r in enumerate(self.cplx.design_chain.residues)
                 if r.kind == "protein" and r.aa in AA_INDEX]
-        idx = [view[i] for i in range(min(len(self.positions), len(view)))]
-        return "".join(chain_sequence[i] for i in idx if i < len(chain_sequence))
+        rank = {p: k for k, p in enumerate(view)}
+        return "".join(chain_sequence[rank[p]] for p in self.positions
+                       if p in rank and rank[p] < len(chain_sequence))
+
+    def expand(self, candidate: str) -> str:
+        """Embed a design-window candidate into the full chain sequence.
+
+        ``Complex.with_sequence`` / ``Chain.set_sequence`` expect a full-chain
+        string, whereas the driver only carries the (possibly much shorter)
+        designable window.  Map through the canonical-protein view to splice it
+        back in without touching fixed / non-canonical residues.
+        """
+        if len(candidate) != len(self.positions):
+            raise ValueError(
+                f"sequence length {len(candidate)} != {len(self.positions)} design positions")
+        # Chain.sequence already excludes HETATM entries attached to the chain
+        chars = list(self.cplx.design_chain.sequence)
+        view = [i for i, r in enumerate(self.cplx.design_chain.residues)
+                if r.kind == "protein" and r.aa in AA_INDEX]
+        rank = {p: k for k, p in enumerate(view)}
+        for k, p in enumerate(self.positions):
+            if p in rank and rank[p] < len(chars):
+                chars[rank[p]] = candidate[k]
+        return "".join(chars)
 
     def apply_sequence(self, seq: str) -> None:
+        """Overwrite the design positions (in order) with a candidate sequence."""
         chain = self.cplx.design_chain
-        # len(seq) must equal the number of designable (canonical protein)
-        # positions; the chain may additionally hold X / water / ion entries
         if len(seq) != len(self.positions):
             raise ValueError(
                 f"sequence length {len(seq)} != {len(self.positions)} designable residues")
-        for p in self.positions:
+        bad = sorted({c for c in seq if c not in AA_INDEX})
+        if bad:
+            raise ValueError(f"non-canonical amino acid(s) in sequence: {bad}")
+        # seq is positional over self.positions, NOT indexed by chain.residues
+        for k, p in enumerate(self.positions):
             r = chain.residues[p]
-            if r.kind == "protein":
-                r.aa = seq[p]
-                r.resname = AA1TO3.get(seq[p], "UNK")
+            r.aa = seq[k]
+            r.resname = AA1TO3.get(seq[k], "UNK")
         self.logits = self.onehot_logits()
 
     def onehot_logits(self, scale: float = 1.0) -> np.ndarray:
-        return scale * onehot_sequence(self.select(self.sequence()))
+        return scale * onehot_sequence(self.sequence())
 
     def partner_onehots(self) -> np.ndarray:
         return np.array([onehot(p.aa) if p.aa in AA_INDEX else np.zeros(N_AA)
@@ -1026,40 +1117,95 @@ class OptimtoolBackend:
         self.epsilon = float(epsilon)
         self.timeout = float(timeout)
 
+    # -- return normalisation ------------------------------------------------
+    @staticmethod
+    def _normalise(out, x0: np.ndarray) -> Tuple[np.ndarray, int, List[float]]:
+        """optimtool kernels return ``(x, k[, f_hist])``; never flatten the tuple."""
+        hist: List[float] = []
+        k = 0
+        if isinstance(out, (tuple, list)):
+            raw = out[0]
+            if len(out) > 1:
+                try:
+                    k = int(out[1])
+                except (TypeError, ValueError):
+                    k = 0
+            if len(out) > 2 and out[2] is not None:
+                try:
+                    hist = [float(v) for v in out[2]]
+                except (TypeError, ValueError):
+                    hist = []
+        else:
+            raw = out
+        try:
+            x = np.asarray(raw, dtype=float).reshape(-1)
+        except (TypeError, ValueError):
+            x = np.asarray(x0, dtype=float).reshape(-1)
+        if x.size != x0.size:           # guard against malformed kernel output
+            x = np.asarray(x0, dtype=float).reshape(-1)
+        return x, k, hist
+
+    def _solver_kwargs(self) -> Dict[str, object]:
+        # The inner wolfe/newton loops of residual & constrained solvers stall
+        # at 1e-10; 1e-4 keeps them stable without losing design accuracy.
+        eps = self.epsilon if self.kind == "scalar" else max(self.epsilon, 1e-4)
+        kw: Dict[str, object] = dict(draw=False, output_f=True, epsilon=eps)
+        if self.kind.startswith("constraint"):
+            # Symbolic Newton on the full 20*N logit block is prohibitively
+            # slow; the gradient-descent kernel keeps the constrained branch
+            # usable while still driving the simplex constraints.
+            kw["method"] = "gradient_descent"
+        if self.solver == "lagrange_augmentedu":
+            # Its multiplier updates rebuild a large symbolic Lagrangian each
+            # step; a looser stationarity tolerance keeps it within budget.
+            kw.update(eta=0.5, epsilon=max(eps, 1e-2), p=1.5)
+        return kw
+
+    def _finish(self, expr, args, x0, out, t0, timed_out) -> OptimResult:
+        x, k, hist = self._normalise(out, x0)
+        f = sp.lambdify(list(args), expr, "numpy")
+        try:
+            fvals = hist if (hist and self.kind == "scalar") else [float(f(*x0))]
+        except (TypeError, ValueError):
+            fvals = []
+        try:
+            fx = float(f(*x))
+            if not fvals or abs(fvals[-1] - fx) > 1e-12:
+                fvals.append(fx)
+        except Exception:
+            pass
+        elapsed = time.time() - t0
+        return OptimResult(x=x, iterations=k or max(0, len(fvals) - 1),
+                           f_values=fvals, method=self.solver, kind=self.kind,
+                           timed_out=timed_out or (self.timeout > 0 and elapsed > self.timeout),
+                           elapsed=elapsed)
+
     def minimize(self, expr: sp.Expr, args: Sequence[sp.Symbol],
                  x0: np.ndarray) -> OptimResult:
+        """Scalar path: minimise ``expr`` directly with the selected kernel."""
         x0 = np.asarray(x0, dtype=float).reshape(-1)
-        f = sp.lambdify(list(args), expr, "numpy")
-        hist: List[float] = [float(f(*x0))]
-
-        kwargs = dict(epsilon=self.epsilon)
         t0 = time.time()
         timed_out = False
         try:
-            x = self._call([expr, list(args), x0], kwargs)
+            # optimtool's p2t() wants a plain list/tuple for x_0
+            out = self._call([expr, list(args), x0.tolist()], self._solver_kwargs())
+        except OptimtoolTimeout:
+            out, timed_out = (x0.tolist(), 0), True
         except Exception:
-            x = x0
-        elapsed = time.time() - t0
-        if elapsed > self.timeout:
-            timed_out = True
-        x = np.asarray(x, dtype=float).reshape(-1)
-        try:
-            hist.append(float(f(*x)))
-        except Exception:
-            pass
-        return OptimResult(x=x, iterations=len(hist), f_values=hist, method=self.solver,
-                           kind=self.kind, timed_out=timed_out, elapsed=elapsed)
+            out = (x0.tolist(), 0)
+        return self._finish(expr, args, x0, out, t0, timed_out)
 
     def _call(self, pos, kwargs):
-        """Run the kernel in a daemon thread guarded by a wall-clock deadline."""
-        import contextlib
-        import io
+        """Run the kernel in a daemon thread guarded by a wall-clock deadline.
+
+        Kernels are called with verbose=False/draw=False, so no stdout capture
+        is needed here: redirect_stdout() inside a thread would replace the
+        process-wide sys.stdout and silently swallow the driver's own output.
+        """
         import threading
 
         def _run():
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                return self.fn(*pos, **kwargs)
+            return self.fn(*pos, **kwargs)
 
         if not self.timeout or self.timeout <= 0:
             return _run()
@@ -1080,9 +1226,47 @@ class OptimtoolBackend:
             raise box["err"]
         return box.get("x", pos[2])
 
+    def _constraints(self, ctx: ObjectiveContext) -> sp.Matrix:
+        """Per-position simplex consistency, expressed in optimtool's sign
+        convention: inequality cons <= 0, equality cons == 0."""
+        rows = []
+        for i in ctx.active:
+            total = sum(ctx.symbols[(i, a)] for a in range(N_AA)) - 1
+            if self.kind == "constraint_unequal":
+                rows.extend([total, -total])       # sum(z) <= 1 and >= 1
+            else:
+                rows.append(total)                 # sum(z) == 1
+        return sp.Matrix(rows)
+
     def minimize_objective(self, objective: CompositeObjective,
                            ctx: ObjectiveContext) -> OptimResult:
-        return self.minimize(objective.build(ctx), ctx.args, ctx.x0)
+        """Route the symbolic objective through whichever optimtool family the
+        selected solver belongs to (scalar / residual / equality / inequality).
+        """
+        expr = objective.build(ctx)
+        if self.kind == "scalar":
+            return self.minimize(expr, ctx.args, ctx.x0)
+
+        args = list(ctx.args)
+        x0 = np.asarray(ctx.x0, dtype=float).reshape(-1)
+        if self.kind == "residual":
+            # Stationarity of the relaxation as a nonlinear least-squares
+            # system: driving the gradient residual to zero reaches the optimum
+            # of the (linear + quadratic) design objective.
+            R = sp.Matrix([expr]).jacobian(sp.Matrix(args)).T
+            pos = [R, args, x0.tolist()]
+        else:
+            pos = [expr, args, self._constraints(ctx), x0.tolist()]
+
+        t0 = time.time()
+        timed_out = False
+        try:
+            out = self._call(pos, self._solver_kwargs())
+        except OptimtoolTimeout:
+            out, timed_out = (x0.tolist(), 0), True
+        except Exception:
+            out = (x0.tolist(), 0)
+        return self._finish(expr, args, x0, out, t0, timed_out)
 
 
 # ===========================================================================
@@ -1138,13 +1322,15 @@ class GradMCMCBranch:
             mutated = False
             for i in block:
                 order = sorted(range(N_AA), key=lambda a: -z[i, a])
-                new_aa = seq[space.positions[i]]
+                # seq is positional over space.positions; block holds those
+                # same positional indices (not indices into chain.residues)
+                new_aa = seq[i]
                 for a in order[:self.topk]:
                     if CANONICAL[a] not in space.omissions.get(i, set()):
                         new_aa = CANONICAL[a]
                         break
-                if new_aa != seq[space.positions[i]]:
-                    seq[space.positions[i]] = new_aa
+                if new_aa != seq[i]:
+                    seq[i] = new_aa
                     mutated = True
             cand = "".join(seq)
             space.apply_sequence(cand)
@@ -1194,25 +1380,159 @@ DEFAULTS: Dict[str, object] = {
     "omit_amino_acids": "",
     "per_residue_omissions": None,
     "objectives": {"contact_energy": 1.0, "sequence_prior": 0.35},
+    "objective_term_kwargs": {},
+    "design_type": "full_redesign",
+    "temperature_start": 1.0,
+    "temperature_end": 0.1,
     "seed": 42,
     "output_dir": "outputs/protopt",
 }
 
 
+# ---------------------------------------------------------------------------
+# Protein-design optimization types (each is a named config preset).
+# The CLI examples below are written in command-line form so that
+# `python protopt.py --list-design-types` doubles as the example catalogue.
+# ---------------------------------------------------------------------------
+
+DESIGN_TYPES: Dict[str, Dict[str, object]] = {
+    "full_redesign": dict(
+        description="Whole-chain redesign: contact energy drives mutations, "
+                    "a light sequence prior keeps them conservative",
+        objectives={"contact_energy": 1.0, "sequence_prior": 0.1},
+        solver="barzilar_borwein", cycles=6, block_size=4, grad_steps=3),
+    "interface_binder": dict(
+        description="Interface-focused binder design: strong contact term, "
+                    "motif frozen, Cys/Pro excluded",
+        objectives={"contact_energy": 1.6, "sequence_prior": 0.2,
+                    "motif_consistency": 1.2, "exclusion": 0.8},
+        omit_amino_acids="CP", solver="bfgs", cycles=8,
+        temperature_start=1.4, temperature_end=0.05),
+    "motif_scaffold": dict(
+        description="Freeze functional motif, redesign the surrounding scaffold",
+        objectives={"contact_energy": 1.0, "sequence_prior": 0.3,
+                    "motif_consistency": 2.0},
+        solver="L_BFGS", cycles=6, temperature_start=0.8, temperature_end=0.05),
+    "composition_bias": dict(
+        description="Global amino-acid composition target via CompositionPenalty",
+        objectives={"contact_energy": 1.0, "sequence_prior": 0.2,
+                    "composition": 0.6},
+        objective_term_kwargs={"composition": {"target": {"A": 0.2, "L": 0.2, "K": 0.1}}},
+        solver="newton_cg", cycles=8),
+    "hydrophobic_core": dict(
+        description="Hydrophobic-core repacking, per-position exclusions",
+        objectives={"contact_energy": 1.4, "sequence_prior": 0.25,
+                    "composition": 0.5, "exclusion": 0.6},
+        objective_term_kwargs={"composition": {"target": {"A": 0.15, "L": 0.25,
+                                                         "V": 0.2, "F": 0.1}}},
+        omit_amino_acids="CP", solver="L_BFGS", cycles=8),
+    "charge_optimization": dict(
+        description="Charge / salt-bridge tuning with inequality-constraint solver",
+        objectives={"contact_energy": 1.5, "sequence_prior": 0.2,
+                    "composition": 0.8},
+        objective_term_kwargs={"composition": {"target": {"K": 0.15, "E": 0.15,
+                                                         "D": 0.1}}},
+        solver="penalty_quadraticu", cycles=5),
+    "loop_remodel": dict(
+        description="Short loop window, small blocks, hotter annealing",
+        objectives={"contact_energy": 0.8, "sequence_prior": 0.15,
+                    "motif_consistency": 1.0},
+        solver="barzilar_borwein", cycles=10, block_size=2, grad_steps=4, topk=3,
+        temperature_start=2.0, temperature_end=0.05),
+    "constraint_solver": dict(
+        description="Equality-constrained relaxation (simplex normalisation)",
+        objectives={"contact_energy": 1.0, "sequence_prior": 0.35,
+                    "motif_consistency": 1.0},
+        solver="lagrange_augmentede", cycles=5),
+    "residual_solver": dict(
+        description="Least-squares branch: gradient residual of the relaxation",
+        objectives={"contact_energy": 1.0, "sequence_prior": 0.35},
+        solver="gauss_newton", cycles=5),
+    "mcmc_annealing": dict(
+        description="Long annealing schedule driven by GradMCMC + Metropolis",
+        objectives={"contact_energy": 1.0, "sequence_prior": 0.35,
+                    "exclusion": 0.4},
+        solver="barzilar_borwein", cycles=12, block_size=3, grad_steps=4,
+        temperature_start=2.0, temperature_end=0.02),
+}
+
+# Command-line examples for every design type; printed by --list-design-types.
+DESIGN_TYPE_EXAMPLES: Dict[str, str] = {
+    "full_redesign":
+        "python protopt.py --pdb 2BEG.pdb --design-type full_redesign --cycles 4 "
+        "--output-dir runs/full",
+    "interface_binder":
+        'python protopt.py --pdb binder.pdb --designed-chain A --design-type interface_binder '
+        '--designable-residues A20-45 --fixed-residues A23,A27 --omit-amino-acids CP '
+        '--print-summary',
+    "motif_scaffold":
+        "python protopt.py --pdb enzyme.pdb --design-type motif_scaffold "
+        "--fixed-residues A10,A12,A15 "
+        "--objectives contact_energy,motif_consistency,sequence_prior",
+    "composition_bias":
+        'python protopt.py --pdb 1ABC.pdb --design-type composition_bias '
+        '--composition-target \'{"A":0.2,"L":0.2,"K":0.1}\' --cycles 8',
+    "hydrophobic_core":
+        'python protopt.py --pdb core.pdb --design-type hydrophobic_core '
+        '--per-residue-omissions \'{"A5,A9":"DEKR","A12-14":"P"}\' --solver L_BFGS',
+    "charge_optimization":
+        "python protopt.py --pdb complex.pdb --design-type charge_optimization "
+        "--solver penalty_quadraticu --epsilon 1e-4",
+    "loop_remodel":
+        "python protopt.py --pdb loop.pdb --design-type loop_remodel "
+        "--designable-residues A30-42 --block-size 2 --topk 3",
+    "constraint_solver":
+        "python protopt.py --pdb 1ABC.cif --designed-chain B --design-type constraint_solver "
+        "--solver lagrange_augmentede --cycles 5",
+    "residual_solver":
+        "python protopt.py --pdb 1ABC.pdb --design-type residual_solver --solver gauss_newton",
+    "mcmc_annealing":
+        "python protopt.py --pdb 2BEG.pdb --design-type mcmc_annealing --cycles 12 "
+        "--temperature-start 2.0 --temperature-end 0.02 --seed 7",
+}
+
+
+def resolve_design_type(name: Optional[str]) -> Dict[str, object]:
+    """Return a copy of the named preset (empty dict for None / 'none')."""
+    if not name or str(name).lower() in ("none", "off", "default"):
+        return {}
+    key = str(name)
+    if key not in DESIGN_TYPES:
+        raise ValueError(f"unknown design type {key!r}; choose from {sorted(DESIGN_TYPES)}")
+    return {k: v for k, v in DESIGN_TYPES[key].items() if k != "description"}
+
+
+def design_type_examples() -> str:
+    """Human-readable catalogue of command-line examples."""
+    lines = ["Protein-design optimization types (command-line examples):"]
+    for name, preset in DESIGN_TYPES.items():
+        lines.append(f"\n[{name}] {preset['description']}")
+        lines.append(f"  {DESIGN_TYPE_EXAMPLES[name]}")
+    return "\n".join(lines)
+
+
 def load_config(path: Optional[str] = None,
-                overrides: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+                overrides: Optional[Dict[str, object]] = None,
+                design_type: Optional[str] = None) -> Dict[str, object]:
+    """Effective config = DEFAULTS <- design-type preset <- config file <- overrides."""
     cfg = dict(DEFAULTS)
+    data: Dict[str, object] = {}
     if path:
         p = Path(path)
         text = p.read_text(encoding="utf-8")
         if _yaml_mod is not None and p.suffix.lower() in (".yaml", ".yml"):
-            data = _yaml_mod.safe_load(text)
+            data = _yaml_mod.safe_load(text) or {}
         else:
             data = json.loads(text)
-        if isinstance(data, dict):
-            cfg.update(data)
+        if not isinstance(data, dict):
+            data = {}
+    name = (design_type if design_type is not None
+            else data.get("design_type") or cfg.get("design_type"))
+    cfg.update(resolve_design_type(name))
+    cfg.update(data)
     if overrides:
         cfg.update({k: v for k, v in overrides.items() if v is not None})
+    cfg["design_type"] = str(name)
     return cfg
 
 
@@ -1242,27 +1562,80 @@ class DesignDriver:
         self.backend = OptimtoolBackend(solver=str(cfg.get("solver", "barzilar_borwein")),
                                         epsilon=float(cfg.get("epsilon", 1e-10)),
                                         timeout=float(cfg.get("timeout", 200.0)))
-        self.objective = CompositeObjective(cfg.get("objectives") or None)
+        self.objective = CompositeObjective(cfg.get("objectives") or None,
+                                           term_kwargs=cfg.get("objective_term_kwargs") or {})
         self.records: List[CycleRecord] = []
         self.initial_metrics: Dict[str, float] = {}
         self.best_output: Optional[object] = None
+        self._space_obj: Optional[DesignSpace] = None
 
     def _space(self) -> DesignSpace:
+        """Build the design space once and keep it in sync with ``self.cplx``."""
         if self.cplx is None:
             raise ValueError("driver needs a Complex (pass cplx=...)")
-        return DesignSpace.from_config(
-            self.cplx,
-            fixed_residues=str(self.cfg.get("fixed_residues", "")),
-            designable_residues=str(self.cfg.get("designable_residues", "")),
-            omit_amino_acids=str(self.cfg.get("omit_amino_acids", "")),
-            per_residue_omissions=self.cfg.get("per_residue_omissions"))
+        if self._space_obj is None:
+            self._space_obj = DesignSpace.from_config(
+                self.cplx,
+                fixed_residues=str(self.cfg.get("fixed_residues", "")),
+                designable_residues=str(self.cfg.get("designable_residues", "")),
+                omit_amino_acids=str(self.cfg.get("omit_amino_acids", "")),
+                per_residue_omissions=self.cfg.get("per_residue_omissions"))
+        return self._space_obj
 
     # -- scoring -------------------------------------------------------------
     def _evaluate(self, seq: str) -> float:
-        """Score a sequence with the symbolic objective."""
+        """Score the *given* sequence with the symbolic objective (higher is better)."""
         space = self._space()
-        ctx = self.objective.context(space, space.designable_indices()[:1] or [0])
+        if seq != space.sequence():
+            space.apply_sequence(seq)
+        active = space.designable_indices() or list(range(space.n_positions))
+        ctx = self.objective.context(space, active)
         return -_seq_loss(space, self.objective, ctx.active)
+
+    def _metrics(self, seq: str, init_seq: str, temperature: float = 0.0) -> Dict[str, float]:
+        """Real per-cycle metrics: objective, contact, prior drift, violations."""
+        space = self._space()
+        if seq != space.sequence():
+            space.apply_sequence(seq)
+        active = space.designable_indices() or list(range(space.n_positions))
+        ctx = self.objective.context(space, active)
+        loss = _seq_loss(space, self.objective, ctx.active)
+        assert space.logits is not None and space.prior is not None
+        contact = 0.0
+        if space.contact_weights is not None and len(space.partners):
+            g = space.contact_weights @ space.partner_onehots() @ contact_potential().T
+            contact = float(sum(g[i] @ space.logits[i] for i in active))
+        prior_drift = float(np.sum((space.logits[active] - space.prior[active]) ** 2))
+        excluded = sum(1 for i in active for aa in space.omissions.get(i, set())
+                       if aa in AA_INDEX and space.logits[i, AA_INDEX[aa]] > 0.5)
+        frozen = [i for i in range(space.n_positions) if space.fixed_mask[i]]
+        broken = sum(1 for i in frozen if init_seq[i] != seq[i])
+        chain = self.cplx.design_chain if self.cplx else None
+        resnums = ([chain.residues[i].resnum for i in space.positions]
+                   if chain is not None else list(range(1, len(seq) + 1)))
+        return dict(score=-loss, loss=loss, contact_energy=contact,
+                    prior_drift=prior_drift, excluded_positions=float(excluded),
+                    broken_fixed_sites=float(broken),
+                    n_mutations=float(len(mutations_between(init_seq, seq, resnums))),
+                    temperature=float(temperature))
+
+    def _consensus(self, seq: str, init_seq: str) -> Dict[str, object]:
+        """Cheap structural/sequence sanity checks before accepting a design."""
+        space = self._space()
+        reasons: List[str] = []
+        if len(seq) != space.n_positions:
+            reasons.append(f"length {len(seq)} != {space.n_positions}")
+        else:
+            bad = sorted({c for c in seq if c not in AA_INDEX})
+            if bad:
+                reasons.append(f"non-canonical letters {bad}")
+            for i, aa in enumerate(seq):
+                if aa in space.omissions.get(i, set()):
+                    reasons.append(f"excluded {aa} at design position {i}")
+            for i in range(min(len(seq), len(init_seq))):
+                if space.fixed_mask[i] and seq[i] != init_seq[i]:
+                    reasons.append(f"fixed position {i} changed")
+        return dict(passed=not reasons, reasons=reasons)
 
     # -- main loop -----------------------------------------------------------
     def run(self) -> Dict[str, object]:
@@ -1272,13 +1645,17 @@ class DesignDriver:
         cycles_dir = ensure_dir(out_dir / "cycles")
         init_seq = space.sequence()
         base_score = self._evaluate(init_seq)
-        prev = self.cplx.with_sequence(init_seq)
+        self.initial_metrics = self._metrics(init_seq, init_seq)
         best_seq = init_seq
         best_score = base_score
         best_cycle = 0
         self.best_output = dict(sequence=init_seq, score=base_score,
                                 metrics=dict(self.initial_metrics))
-        write_ca_pdb(prev, cycles_dir / "cycle_00.pdb")
+        # Cycle 0 keeps all atoms: write_structure() -> write_pdb() for the
+        # full assembly, write_ca_pdb() for the predictor hand-off format.
+        initial_cplx = self.cplx.with_sequence(space.expand(init_seq))
+        write_ca_pdb(initial_cplx, cycles_dir / "cycle_00.pdb")
+        write_structure(initial_cplx, cycles_dir / "cycle_00_full.pdb")
         (cycles_dir / "cycle_00.fasta").write_text(
             f">cycle_00 {self.cplx.designed_chain}\n{init_seq}\n", encoding="utf-8")
 
@@ -1292,11 +1669,15 @@ class DesignDriver:
                                 grad_steps=int(cfg.get("grad_steps", 3)),
                                 topk=int(cfg.get("topk", 2)))
             seq, props, optim = gb.propose(space, temp, self.rng)
-            detail: Dict[str, object] = dict(proposals=props, optim=optim, temperature=temp)
+            detail: Dict[str, object] = dict(proposals=props, optim=optim,
+                                             temperature=temp, solver=self.backend.solver,
+                                             solver_kind=self.backend.kind,
+                                             design_type=str(cfg.get("design_type", "")))
             score = self._evaluate(seq)
-            metrics: Dict[str, float] = {}
-            consensus: Dict[str, object] = dict(passed=True, reasons=[])
-            accepted = score >= best_score
+            consensus = self._consensus(seq, init_seq)
+            metrics = self._metrics(seq, init_seq, temp)
+            metrics["score"] = score
+            accepted = bool(consensus["passed"]) and score >= best_score
             if accepted:
                 best_seq, best_score, best_cycle = seq, score, c
                 self.best_output = dict(sequence=seq, score=score,
@@ -1308,22 +1689,28 @@ class DesignDriver:
                               metrics=metrics, consensus=consensus,
                               accepted=accepted, detail=detail)
             self.records.append(rec)
-            write_ca_pdb(prev, cycles_dir / f"cycle_{c:02d}.pdb")
+            cycle_cplx = self.cplx.with_sequence(space.expand(rec.sequence))
+            write_ca_pdb(cycle_cplx, cycles_dir / f"cycle_{c:02d}.pdb")
+            write_structure(cycle_cplx, cycles_dir / f"cycle_{c:02d}_full.pdb")
             (cycles_dir / f"cycle_{c:02d}.fasta").write_text(
                 f">cycle_{c:02d} {self.cplx.designed_chain} branch={branch} "
-                f"accepted={accepted} score={score}\n{rec.sequence}\n", encoding="utf-8")
+                f"accepted={accepted} score={score:.4f}\n{rec.sequence}\n", encoding="utf-8")
             self._dump(out_dir, init_seq, best_seq, best_cycle, best_score, cfg)
 
         chain = self.cplx.design_chain
         resnums = [chain.residues[i].resnum for i in space.positions]
         muts = mutations_between(init_seq, best_seq, resnums, chain=self.cplx.designed_chain)
-        final = self.cplx.with_sequence(best_seq)
+        final = self.cplx.with_sequence(space.expand(best_seq))
         write_ca_pdb(final, out_dir / "final_design.pdb")
+        write_structure(final, out_dir / "final_design_full.pdb")
         (out_dir / "final_design.fasta").write_text(
             f">final_design best_cycle={best_cycle} score={best_score:.4f}\n{best_seq}\n",
             encoding="utf-8")
         space.apply_sequence(best_seq)
         summary = dict(
+            design_type=str(cfg.get("design_type", "")),
+            solver=self.backend.solver, solver_kind=self.backend.kind,
+            objectives={t.name: t.weight for t in self.objective.terms},
             best_cycle=best_cycle, best_score=best_score,
             final_design={self.cplx.designed_chain: best_seq},
             mutations=muts,
@@ -1354,7 +1741,8 @@ class DesignDriver:
 def optimize_structure(pdb_path: str, designed_chain: Optional[str] = None,
                        **overrides) -> Dict[str, object]:
     """One-call entry: read any structure, run the kernel, return the summary."""
-    cplx = read_structure(pdb_path, designed_chain=designed_chain or "A")
+    # None lets read_structure() pick the first protein chain (PDB or mmCIF).
+    cplx = read_structure(pdb_path, designed_chain=designed_chain)
     cfg = load_config(overrides=overrides or None)
     return DesignDriver(cfg, cplx=cplx).run()
 
@@ -1366,15 +1754,20 @@ def optimize_structure(pdb_path: str, designed_chain: Optional[str] = None,
 def _build_argparser():
     import argparse
     ap = argparse.ArgumentParser(
-        prog="protopt_core",
+        prog="protopt",
         description="Generic model-agnostic protein/nucleic/ligand design optimizer kernel",
         epilog="Every optional flag defaults to None: unless given explicitly, the value "
                "comes from --config (if any) and then from DEFAULTS. "
                "Command-line flags have the highest priority.")
-    ap.add_argument("--pdb", required=True, help="structure file (.pdb / .cif / .mmcif)")
+    ap.add_argument("--pdb", default=None, help="structure file (.pdb / .cif / .mmcif)")
     ap.add_argument("--designed-chain", default=None,
                     help="chain to design (default: first protein chain)")
     ap.add_argument("--config", default=None, help="JSON/YAML config file")
+    ap.add_argument("--design-type", default=None, choices=sorted(DESIGN_TYPES),
+                    help="protein-design optimization type (preset config; "
+                         "default: DEFAULTS/config)")
+    ap.add_argument("--list-design-types", action="store_true",
+                    help="print all design types and their command-line examples, then exit")
 
     # -- loop / branch --
     ap.add_argument("--cycles", type=int, default=None,
@@ -1412,6 +1805,9 @@ def _build_argparser():
     ap.add_argument("--per-residue-omissions", default=None,
                     help='per-position exclusions as a JSON object, '
                          'e.g. {"A2": "GP"} (default: DEFAULTS/config)')
+    ap.add_argument("--composition-target", default=None,
+                    help='composition objective target as JSON, '
+                         'e.g. \'{"A":0.2,"L":0.2}\' (implies the composition term)')
 
     # -- io --
     ap.add_argument("--seed", type=int, default=None,
@@ -1422,9 +1818,32 @@ def _build_argparser():
     return ap
 
 
+def _parse_objectives(spec: str, ap) -> Dict[str, float]:
+    """``contact_energy,sequence_prior=0.5`` -> weighted term mapping."""
+    out: Dict[str, float] = {}
+    for token in spec.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        name, sep, weight = token.partition("=")
+        name = name.strip()
+        if name not in TERM_REGISTRY:
+            ap.error(f"--objectives: unknown term {name!r}; choose from {sorted(TERM_REGISTRY)}")
+        try:
+            out[name] = float(weight) if sep else 1.0
+        except ValueError:
+            ap.error(f"--objectives: bad weight for {name!r}")
+    return out
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = _build_argparser()
     args = ap.parse_args(argv)
+    if args.list_design_types:
+        print(design_type_examples())
+        return 0
+    if args.pdb is None:
+        ap.error("--pdb is required (or use --list-design-types)")
     if args.epsilon is not None and args.epsilon <= 0:
         ap.error("--epsilon must be > 0")
     if args.timeout is not None and args.timeout < 0:
@@ -1438,8 +1857,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not isinstance(omissions, dict) or not all(isinstance(k, str) for k in omissions):
             ap.error("--per-residue-omissions must be a JSON object mapping residue specs to strings")
         omissions = {k: str(v) for k, v in omissions.items()}
+    composition_target = None
+    if args.composition_target is not None:
+        try:
+            composition_target = json.loads(args.composition_target)
+        except (ValueError, TypeError) as exc:
+            ap.error(f"--composition-target is not valid JSON: {exc}")
+        if not isinstance(composition_target, dict):
+            ap.error("--composition-target must be a JSON object of amino acid -> fraction")
+        try:
+            composition_target = {str(k).upper(): float(v)
+                                  for k, v in composition_target.items()}
+        except (TypeError, ValueError):
+            ap.error("--composition-target fractions must be numbers")
 
-    cfg = load_config(args.config, overrides={
+    cfg = load_config(args.config, design_type=args.design_type, overrides={
         "cycles": args.cycles,
         "solver": args.solver,
         "epsilon": args.epsilon,
@@ -1455,15 +1887,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "per_residue_omissions": omissions,
         "seed": args.seed,
         "output_dir": args.output_dir,
-        "objectives": ({t.strip(): 1.0 for t in args.objectives.split(",") if t.strip()}
+        "objectives": (_parse_objectives(args.objectives, ap)
                        if args.objectives is not None else None),
     })
+    if composition_target:
+        kw = dict(cfg.get("objective_term_kwargs") or {})
+        kw["composition"] = dict(kw.get("composition") or {}, target=composition_target)
+        cfg["objective_term_kwargs"] = kw
+        if "composition" not in (cfg.get("objectives") or {}):
+            obj = dict(cfg.get("objectives") or {})
+            obj["composition"] = 0.6
+            cfg["objectives"] = obj
     cplx = read_structure(args.pdb, designed_chain=args.designed_chain)
     summary = DesignDriver(cfg, cplx=cplx).run()
     if args.print_summary:
         print(json.dumps(summary, indent=2, default=str))
     else:
-        print(f"best_cycle={summary['best_cycle']} best_score={summary['best_score']:.4f} "
+        print(f"design_type={summary['design_type']} solver={summary['solver']} "
+              f"best_cycle={summary['best_cycle']} best_score={summary['best_score']:.4f} "
               f"mutations={summary['mutations']} -> {summary['output_dir']}")
     return 0
 
