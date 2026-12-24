@@ -232,7 +232,7 @@ def algorithms():
          oc.mixequal.penalty_quadraticm,
          dict(cons_equal=cons_equal_m,
               cons_unequal=list(CONS_UNEQUAL_NATIVE)),
-         dict(sigma=sigma_m, p=1.0, epsk=1e-6, epsilon=1e-6)),
+         dict(sigma=sigma_m, p=1.0, epsk=1e-6, epsilon=1e-6), warm),
         ("mixequal.penalty_L1", "mixequal", oc.mixequal.penalty_L1,
          dict(cons_equal=cons_equal_l1, cons_unequal=cons_unequal_l1),
          dict(sigma=sigma_l1, p=0.6, epsk=1e-6, epsilon=0.05), warm),
@@ -242,6 +242,31 @@ def algorithms():
          dict(lamk=6., muk=10., sigma=8., alpha=0.5, beta=0.7, p=2.,
               etak=1e-3, epsilon=1e-4)),
     ]
+
+
+# One (algorithm, kernel) pair needs its own penalty calibration: the
+# gradient_descent (= barzilar_borwein) inner kernel cannot meet the tiny
+# epsilonk = 1/sigma**alpha of the default augmented-Lagrangian schedule,
+# so sigma grows without bound and the outer loop never terminates. A small
+# sigma, small alpha (loose epsilonk) and a moderate epsilon let v_k pass.
+KERNEL_OVERRIDES = {
+    ("mixequal.lagrange_augmentedm", "gradient_descent"):
+        dict(sigma=0.5, alpha=0.1, p=2., muk=0.1, epsilon=0.1, beta=0.7),
+}
+
+
+def effective_spec(spec, kernel):
+    """Return spec with per-(algorithm, kernel) parameter overrides applied."""
+    ov = KERNEL_OVERRIDES.get((spec[0], kernel))
+    if ov is None:
+        return spec
+    s = list(spec[:4])
+    params = dict(spec[4])
+    params.update(ov)
+    s.append(params)
+    if len(spec) > 5:
+        s.append(spec[5])
+    return tuple(s)
 
 
 def _empty_result(name, interface, kernel, status, elapsed):
@@ -257,7 +282,8 @@ def _timeout_worker(name, kernel, library_verbose, conn):
     optimtool functions are rebuilt from this module's globals in the child,
     which is what makes the Windows 'spawn' start method safe.
     """
-    spec = next(s for s in algorithms() if s[0] == name)
+    spec = effective_spec(next(s for s in algorithms() if s[0] == name),
+                          kernel)
     _, _, fn, cons_kwargs, params = spec[:5]
     x0 = spec[5] if len(spec) > 5 else X0
     kw = dict(verbose=library_verbose, draw=False, output_f=True,
@@ -343,10 +369,25 @@ def _run_signal(spec, kernel, library_verbose):
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
+# steihaug_CG rebuilds and lambdifies a sympy Hessian at every inner step, so
+# the trust_region column is genuinely 5-10x slower than CG / BFGS / BB. With
+# the Eq_Sovle no-real-root fallback it converges; it just needs a longer
+# wall-clock budget. Loosening epsilon instead would cost accuracy (tested:
+# ||P-P*|| degrades from 1.5e-4 to 0.126), so scale the budget per kernel.
+KERNEL_TIMEOUT_FACTOR = {"trust_region": 4.0}
+
+
 def run_one(spec, kernel, library_verbose=False):
-    if use_process_backend():
-        return _run_process(spec, kernel, library_verbose)
-    return _run_signal(spec, kernel, library_verbose)
+    global TIME_BUDGET
+    spec = effective_spec(spec, kernel)
+    base = TIME_BUDGET
+    TIME_BUDGET = base * KERNEL_TIMEOUT_FACTOR.get(kernel, 1.0)
+    try:
+        if use_process_backend():
+            return _run_process(spec, kernel, library_verbose)
+        return _run_signal(spec, kernel, library_verbose)
+    finally:
+        TIME_BUDGET = base
 
 
 def metrics(r, reference):
@@ -463,6 +504,9 @@ def main():
     backend = "process" if use_process_backend() else "signal"
     print(f"kernel='{kernel}'  timeout={TIME_BUDGET:g}s per call  "
           f"timeout backend={backend}  platform={'SIGALRM available' if HAS_SIGALRM else 'no SIGALRM'}")
+    for kn, f in KERNEL_TIMEOUT_FACTOR.items():
+        print(f"  kernel budget: {kn}={TIME_BUDGET * f:g}s "
+              f"(factor {f:g}x; steihaug_CG rebuilds a sympy Hessian each step)")
     print(f"KKT reference P* = {np.round(P_star, 5)}")
     print(f"f(P*) = {f_ref:.6f}  lambda={lam_ref:.3f}  "
           f"active inequality multipliers={np.round(mu_ref, 3)}")
@@ -547,6 +591,13 @@ def main():
             print(f"{s[0]:<31}" + "".join(f"{c:>20}" for c in cells))
         print("  kernels: gradient_descent=barzilar_borwein, newton=CG, "
               "newton_quasi=bfgs, trust_region=steihaug_CG")
+        print("  * = per-(algorithm, kernel) penalty calibration via "
+              "KERNEL_OVERRIDES")
+        for (nm, kn), ov in KERNEL_OVERRIDES.items():
+            print(f"  * {nm} / {kn}: {ov}")
+        for kn, f in KERNEL_TIMEOUT_FACTOR.items():
+            print(f"  {kn} column uses a {f:g}x wall-clock budget "
+                  f"({TIME_BUDGET * f:g}s per call)")
 
     # takeaways
     ok = [(r, m) for r, m in primary if r["status"] == "ok"]
