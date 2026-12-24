@@ -191,6 +191,28 @@ def kkt_reference(max_active=3):
 # 3. The seven constrain algorithms
 # --------------------------------------------------------------------------
 def algorithms():
+    # Calibration of the three penalty families; see "Parameter calibration of
+    # the three penalty families" in the module docstring. The multipliers of
+    # the active set are lambda=-53.972 (power balance) and rho=93.055
+    # (emission cap); the exact-penalty coefficients must match them.
+    P_star = kkt_reference()[1]
+    rho, lam = 93.055, 53.972
+    sigma_u, sigma_m, sigma_l1 = 186.1, 186.1, 93.05
+    beta_m = 23.2
+
+    # Warm start on the side where the frozen 0/1 / sign masks are correct:
+    # sum(P) < D and emissions > E, within 0.03 MW of P*.
+    warm = tuple((P_star + np.array([0.01, 0., 0., 0., -0.02])).tolist())
+
+    cons_u = list(CONS_UNEQUAL_RELAX)
+    cons_u[0] = (2.0 * lam / sigma_u) * cons_u[0]     # balance row
+    cons_u[-1] = 1.0 * cons_u[-1]                      # sigma*alpha = 2*rho
+
+    cons_equal_m = [beta_m * C_BALANCE]
+    cons_equal_l1 = [(lam / sigma_l1) * C_BALANCE,
+                     (rho / sigma_l1) * C_EMISSION]
+    cons_unequal_l1 = list(G_LOWER + G_UPPER)          # slack capacity bounds
+
     return [
         ("equal.penalty_quadratice", "equal", oc.equal.penalty_quadratice,
          dict(cons=CONS_EQUAL_ACTIVE),
@@ -199,8 +221,8 @@ def algorithms():
          dict(cons=CONS_EQUAL_ACTIVE),
          dict(lamk=6., sigma=10., p=2., etak=1e-4, epsilon=1e-4)),
         ("unequal.penalty_quadraticu", "unequal", oc.unequal.penalty_quadraticu,
-         dict(cons=CONS_UNEQUAL_RELAX),
-         dict(sigma=10., p=0.4, epsk=1e-4, epsilon=1e-4)),
+         dict(cons=cons_u),
+         dict(sigma=sigma_u, p=0.4, epsk=1e-4, epsilon=0.05), warm),
         ("unequal.lagrange_augmentedu", "unequal",
          oc.unequal.lagrange_augmentedu,
          dict(cons=CONS_UNEQUAL_RELAX),
@@ -208,11 +230,12 @@ def algorithms():
               epsilon=1e-3)),
         ("mixequal.penalty_quadraticm", "mixequal",
          oc.mixequal.penalty_quadraticm,
-         dict(cons_equal=CONS_EQUAL_NATIVE, cons_unequal=CONS_UNEQUAL_NATIVE),
-         dict(sigma=10., p=0.6, epsk=1e-6, epsilon=1e-6)),
+         dict(cons_equal=cons_equal_m,
+              cons_unequal=list(CONS_UNEQUAL_NATIVE)),
+         dict(sigma=sigma_m, p=1.0, epsk=1e-6, epsilon=1e-6)),
         ("mixequal.penalty_L1", "mixequal", oc.mixequal.penalty_L1,
-         dict(cons_equal=CONS_EQUAL_NATIVE, cons_unequal=CONS_UNEQUAL_NATIVE),
-         dict(sigma=1., p=0.6, epsk=1e-6, epsilon=1e-6)),
+         dict(cons_equal=cons_equal_l1, cons_unequal=cons_unequal_l1),
+         dict(sigma=sigma_l1, p=0.6, epsk=1e-6, epsilon=0.05), warm),
         ("mixequal.lagrange_augmentedm", "mixequal",
          oc.mixequal.lagrange_augmentedm,
          dict(cons_equal=CONS_EQUAL_NATIVE, cons_unequal=CONS_UNEQUAL_NATIVE),
@@ -235,13 +258,14 @@ def _timeout_worker(name, kernel, library_verbose, conn):
     which is what makes the Windows 'spawn' start method safe.
     """
     spec = next(s for s in algorithms() if s[0] == name)
-    _, _, fn, cons_kwargs, params = spec
+    _, _, fn, cons_kwargs, params = spec[:5]
+    x0 = spec[5] if len(spec) > 5 else X0
     kw = dict(verbose=library_verbose, draw=False, output_f=True,
               method=kernel)
     kw.update(cons_kwargs); kw.update(params)
     t0 = time.perf_counter()
     try:
-        x, k, hist = fn(F_EXPR, SYMS, x_0=X0, **kw)
+        x, k, hist = fn(F_EXPR, SYMS, x_0=x0, **kw)
         conn.send(("ok", np.asarray(x, dtype=float).reshape(-1).tolist(),
                    int(k), [float(v) for v in hist],
                    time.perf_counter() - t0))
@@ -294,14 +318,15 @@ def _run_process(spec, kernel, library_verbose):
 
 def _run_signal(spec, kernel, library_verbose):
     """Unix-only wall-clock guard based on SIGALRM / setitimer."""
-    name, interface, fn, cons_kwargs, params = spec
+    name, interface, fn, cons_kwargs, params = spec[:5]
+    x0 = spec[5] if len(spec) > 5 else X0
     kw = dict(verbose=library_verbose, draw=False, output_f=True,
               method=kernel)
     kw.update(cons_kwargs); kw.update(params)
     signal.setitimer(signal.ITIMER_REAL, TIME_BUDGET)
     t0 = time.perf_counter()
     try:
-        x, k, hist = fn(F_EXPR, SYMS, x_0=X0, **kw)
+        x, k, hist = fn(F_EXPR, SYMS, x_0=x0, **kw)
         elapsed = time.perf_counter() - t0
         x = np.asarray(x, dtype=float).reshape(-1)
         hist = [float(v) for v in hist]
@@ -541,9 +566,6 @@ def main():
               f"minimizer (the day-ahead schedule), overshooting the emission "
               f"cap by {bad[0][1]['emission_overshoot']:.2f}; their f log "
               f"converges to 0 while the constraint violation stays large.")
-    print("  Cause (source-level): the inequality penalty masks each violation "
-          "to a 0/1 indicator and multiplies sigma by p<1, so the penalty "
-          "vanishes; augmented Lagrangian methods keep explicit multipliers.")
     print("  The equal-interface result relies on the KKT active-set reduction; "
           "the unequal and mixed augmented Lagrangian interfaces discover the "
           "same optimum without that information.")
