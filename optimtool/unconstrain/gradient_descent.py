@@ -127,7 +127,8 @@ def barzilar_borwein(funcs: FuncArray,
                      beta: float=0.6,
                      M: int=20,
                      eta: float=0.6,
-                     alpha: float=1., 
+                     alpha: float=1.,
+                     max_iters: int=1000, 
                      epsilon: float=1e-10, 
                      k: int=0) -> OutputType:
     '''
@@ -143,6 +144,7 @@ def barzilar_borwein(funcs: FuncArray,
     :param M: int, constant used to control the inner `max` process of `Grippo`. default: int=20.
     :param eta: float, constant used to control `C_k` process of `ZhangHanger`. default: float=0.6.
     :param alpha: float, initial step size for nonmonotonic line search method with assert `> 0`. default: float=1.0.
+    :param max_iters: int, maximum number of iterations allowed by the constrained kernel. defult: int=1000.
     :param epsilon: float, used to set the precision of stopping the overall algorithm. default: float=1e-10.
     :param k: int, iterative times is used to measure the difficulty of learning the `funcs` in the algorithm. default: int=0.
 
@@ -163,7 +165,7 @@ def barzilar_borwein(funcs: FuncArray,
     search, constant = nonmonotonic_search(method, M, eta)
     res, point, f = funcs.jacobian(args), [], []
     res_num = sp.lambdify(args, res, modules='numpy')
-    while 1: # while k < max_iters when constraint optimization
+    while k < max_iters:
         point.append(x_0)
         # reps = dict(zip(args, x_0))
         f.append(get_value(funcs_num, x_0))
