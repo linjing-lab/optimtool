@@ -115,7 +115,7 @@ def Eq_Sovle(sk: NDArray,
         sub += i**2
     h = sp.sqrt(sub) - delta
     mt = sp.solve(h)
-    return mt[0]
+    return mt[0] if mt else 0.0
 
 def steihaug(sk: List[int], 
              rk: NDArray, 
