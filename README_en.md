@@ -47,7 +47,7 @@ git clone https://github.com/linjing-lab/optimtool.git
 cd optimtool
 pip install -e . --verbose
 ```
-> Support neural network algorithms such as block_nn, jax_nn, jax_batch_nn, etc., including full batch machine learning based on optimtool, BFGS machine learning based on JAX, and small batch training based on JAX machine learning.
+> Support neural network algorithms such as block_nn, jax_nn, jax_batch_nn, etc., including full batch machine learning based on optimtool, BFGS machine learning based on JAX, and small batch training based on JAX machine learning. Provide the generic, model-agnostic sequence-design optimization kernel along with its protein-design cases (protopt.py, protopt_cases.py) and bundled PDB/mmCIF inputs. Support case studies on PINN ODE inversion, force-field fitting, equation-of-state materials, maximum-entropy Ising inversion, optimal-control trajectories, materials inverse design, the OT-εAD multi-objective framework (mo_solver.py, mo_zdt3.py), quantum PL noise, and carbon-aware redispatch.
 
 download stable version：
 ```text

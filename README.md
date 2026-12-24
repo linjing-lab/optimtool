@@ -47,7 +47,7 @@ git clone https://github.com/linjing-lab/optimtool.git
 cd optimtool
 pip install -e . --verbose
 ```
-> 支持block_nn, jax_nn, jax_batch_nn等神经网络算法，分别是基于optimtool的全批量机器学习，基于JAX的BFGS机器学习，基于小批量训练的JAX机器学习。
+> 支持block_nn, jax_nn, jax_batch_nn等神经网络算法，分别是基于optimtool的全批量机器学习，基于JAX的BFGS机器学习，基于小批量训练的JAX机器学习。提供通用、模型无关的序列设计优化内核及其蛋白质设计案例（protopt.py, protopt_cases.py）与内置 PDB/mmCIF 输入，以及 PINN ODE 反演、力场拟合、状态方程材料、最大熵 Ising 反演、最优控制轨迹、材料逆向设计、OT-εAD 多目标框架（mo_solver.py、mo_zdt3.py）、量子 PL 噪声和碳感知再调度。
 
 下载稳定版：
 ```text
